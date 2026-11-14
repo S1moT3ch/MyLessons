@@ -111,6 +111,54 @@ async def handle_get(request: Request):
         res = redis_service.calculate_and_save_starting_offsets()
         return JSONResponse(res)
 
+    # Popolamento / sincronizzazione griglie orari docenti nel DB Redis
+    if action in ("seedRedisSchedulesFromSheets", "syncSchedulesToRedis"):
+        key = params.get("key", "") or params.get("password", "")
+        if not redis_service.is_authorized(key):
+            return JSONResponse({"status": "error", "message": "Non autorizzato: Password errata"}, status_code=401)
+        teachers = sheets_service.get_teachers_list()
+        synced = []
+        for t in teachers:
+            t_name = t.get("name", "")
+            if t_name and t_name not in [x["teacher"] for x in synced]:
+                try:
+                    data = sheets_service.get_cached_teacher_schedule(t_name, ttl_seconds=5)
+                    studenti_rows = sheets_service.get_cached_sheet_values("Studenti", ttl_seconds=30)
+                    nomi_map = {r[1].lower().strip(): f"{r[2]} {r[3]}".strip() for r in studenti_rows[1:] if len(r) >= 4 and r[1]}
+                    res_slots = []
+                    for g in CANONICAL_DAYS:
+                        col_ora = DAY_MAP[g]
+                        col_em = col_ora + 1
+                        slot_by_time = {}
+                        for r in range(1, len(data)):
+                            if col_ora < len(data[r]) and data[r][col_ora]:
+                                ora_str = str(data[r][col_ora]).strip()
+                                if not ora_str:
+                                    continue
+                                emails_str = data[r][col_em] if col_em < len(data[r]) else ""
+                                em_list = [e.strip() for e in emails_str.split(",") if e.strip() and "@" in e]
+                                if ora_str not in slot_by_time:
+                                    slot_by_time[ora_str] = list(em_list)
+                                else:
+                                    for em in em_list:
+                                        if em not in slot_by_time[ora_str]:
+                                            slot_by_time[ora_str].append(em)
+
+                        for ora_str, emails in sorted(slot_by_time.items(), key=lambda x: x[0]):
+                            students_arr = [{"email": e, "nome": nomi_map.get(e.lower(), e)} for e in emails]
+                            res_slots.append({
+                                "giorno": g,
+                                "ora": ora_str,
+                                "email": ",".join(emails),
+                                "students": students_arr,
+                                "nome": students_arr[0]["nome"] if students_arr else ""
+                            })
+                    redis_service.save_teacher_schedule_db(t_name, res_slots)
+                    synced.append({"teacher": t_name, "slotsCount": len(res_slots), "status": "saved_to_redis"})
+                except Exception as e_s:
+                    synced.append({"teacher": t_name, "status": "error", "error": str(e_s)})
+        return JSONResponse({"status": "success", "results": synced})
+
     if action == "verifyTeacherCode":
         input_code = params.get("code", "")
         return JSONResponse({"status": "success", "isValid": bool(input_code) and (input_code == TEACHER_SECRET_CODE)})
@@ -204,34 +252,66 @@ async def handle_get(request: Request):
         result = []
         for t_name in target_teachers:
             try:
-                data = get_cached_teacher_schedule(t_name, ttl_seconds=20)
-                if not data or len(data) < 2:
-                    continue
-                for g in CANONICAL_DAYS:
-                    col_ora = DAY_MAP[g]
-                    col_em = col_ora + 1
-                    for r in range(1, len(data)):
-                        if col_em < len(data[r]) and data[r][col_em]:
-                            emails_in_slot = [e.strip().lower() for e in data[r][col_em].split(",") if e.strip()]
-                            if auth_email in emails_in_slot:
-                                ora_fmt = str(data[r][col_ora]).strip()
-                                clean_time = re.sub(r"[^0-9]", "", ora_fmt)
-                                raw_key = f"{t_name}-{g.strip()}-{clean_time}-{auth_email}"
-                                norm_key = normalize_fb_key(t_name, g, ora_fmt, auth_email)
+                # 1. Recupero prioritario ad altissima velocità dal DB Redis
+                teacher_sched = None
+                try:
+                    teacher_sched = redis_service.get_teacher_schedule_db(t_name)
+                except Exception:
+                    pass
 
-                                fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
-                                if not fb_obj:
-                                    for k, val in fb_map.items():
-                                        if auth_email in k and (clean_time in k or ora_fmt in k):
-                                            fb_obj = val
-                                            break
+                if teacher_sched is not None and len(teacher_sched) > 0:
+                    for slot in teacher_sched:
+                        slot_emails = [e.strip().lower() for e in slot.get("email", "").split(",") if e.strip()]
+                        if auth_email in slot_emails:
+                            g = slot.get("giorno", "")
+                            ora_fmt = str(slot.get("ora", "")).strip()
+                            clean_time = re.sub(r"[^0-9]", "", ora_fmt)
+                            raw_key = f"{t_name}-{g.strip()}-{clean_time}-{auth_email}"
+                            norm_key = normalize_fb_key(t_name, g, ora_fmt, auth_email)
 
-                                result.append({
-                                    "giorno": g,
-                                    "ora": ora_fmt,
-                                    "teacherName": t_name,
-                                    "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
-                                })
+                            fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
+                            if not fb_obj:
+                                for k, val in fb_map.items():
+                                    if auth_email in k and (clean_time in k or ora_fmt in k):
+                                        fb_obj = val
+                                        break
+
+                            result.append({
+                                "giorno": g,
+                                "ora": ora_fmt,
+                                "teacherName": t_name,
+                                "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
+                            })
+                else:
+                    # 2. Fallback a Google Sheets se non ancora memorizzato in Redis
+                    data = get_cached_teacher_schedule(t_name, ttl_seconds=20)
+                    if not data or len(data) < 2:
+                        continue
+                    for g in CANONICAL_DAYS:
+                        col_ora = DAY_MAP[g]
+                        col_em = col_ora + 1
+                        for r in range(1, len(data)):
+                            if col_em < len(data[r]) and data[r][col_em]:
+                                emails_in_slot = [e.strip().lower() for e in data[r][col_em].split(",") if e.strip()]
+                                if auth_email in emails_in_slot:
+                                    ora_fmt = str(data[r][col_ora]).strip()
+                                    clean_time = re.sub(r"[^0-9]", "", ora_fmt)
+                                    raw_key = f"{t_name}-{g.strip()}-{clean_time}-{auth_email}"
+                                    norm_key = normalize_fb_key(t_name, g, ora_fmt, auth_email)
+
+                                    fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
+                                    if not fb_obj:
+                                        for k, val in fb_map.items():
+                                            if auth_email in k and (clean_time in k or ora_fmt in k):
+                                                fb_obj = val
+                                                break
+
+                                    result.append({
+                                        "giorno": g,
+                                        "ora": ora_fmt,
+                                        "teacherName": t_name,
+                                        "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
+                                    })
             except Exception as e_sheet:
                 print(f"[DISPATCHER] Errore lettura orario '{t_name}': {e_sheet}")
 
@@ -248,6 +328,16 @@ async def handle_get(request: Request):
 
     if action == "getStudentSchedules":
         teacher_name = params.get("teacherName", "").strip()
+
+        # 1. Recupero prioritario ad altissima velocità dal DB Redis
+        try:
+            db_schedules = redis_service.get_teacher_schedule_db(teacher_name)
+            if db_schedules is not None and len(db_schedules) > 0:
+                return JSONResponse({"status": "success", "data": db_schedules, "source": "redis"})
+        except Exception as e_redis:
+            print(f"[DISPATCHER] Avviso lettura orario Redis per '{teacher_name}': {e_redis}")
+
+        # 2. Fallback a Google Sheets se non ancora memorizzato in Redis
         data = get_cached_teacher_schedule(teacher_name, ttl_seconds=20)
         if len(data) < 2:
             return JSONResponse({"status": "success", "data": []})
@@ -284,7 +374,15 @@ async def handle_get(request: Request):
                     "students": students_arr,
                     "nome": students_arr[0]["nome"] if students_arr else ""
                 })
-        return JSONResponse({"status": "success", "data": result})
+
+        # Popola automaticamente Redis per rendere istantanee tutte le richieste future
+        if result:
+            try:
+                redis_service.save_teacher_schedule_db(teacher_name, result)
+            except Exception:
+                pass
+
+        return JSONResponse({"status": "success", "data": result, "source": "sheets_fallback"})
 
     if action == "getStudentBalances":
         return JSONResponse({"status": "success", "data": sheets_service.get_student_balances(params.get("studentEmail", ""))})

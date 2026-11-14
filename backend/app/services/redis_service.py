@@ -161,6 +161,32 @@ def execute_redis_command(*args) -> Any:
         return cnt
     return None
 
+def save_teacher_schedule_db(teacher_name: str, schedules: List[Dict[str, Any]]) -> bool:
+    """Salva la matrice/griglia oraria del docente direttamente nel DB Redis."""
+    clean_t = (teacher_name or "").strip()
+    if not clean_t:
+        return False
+    key = f"mylessons:schedule:{clean_t}"
+    execute_redis_command("SET", key, json.dumps(schedules))
+    execute_redis_command("SADD", "mylessons:teachers", clean_t)
+    return True
+
+def get_teacher_schedule_db(teacher_name: str) -> Optional[List[Dict[str, Any]]]:
+    """Recupera la matrice/griglia oraria del docente dal DB Redis."""
+    clean_t = (teacher_name or "").strip()
+    if not clean_t:
+        return None
+    key = f"mylessons:schedule:{clean_t}"
+    raw = execute_redis_command("GET", key)
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return None
+
 def save_or_update_lesson(teacher_name: str, lesson_data: Dict[str, Any]):
     fp = lesson_data.get("fingerprint") or f"{teacher_name}_{lesson_data.get('student_email')}_{lesson_data.get('start_time')}"
     key = f"mylessons:lesson:{fp}"

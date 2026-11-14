@@ -77,15 +77,24 @@ def get_teacher_subscribers_with_counts(teacher_id: str) -> List[Dict]:
     weekly_counts = {}
     if teacher_name:
         try:
-            data = get_cached_teacher_schedule(teacher_name, ttl_seconds=20)
-            col_indices = [DAY_MAP[g] + 1 for g in CANONICAL_DAYS]
-            for r in range(1, len(data)):
-                for c in col_indices:
-                    if c < len(data[r]) and data[r][c]:
-                        for email in data[r][c].split(","):
-                            clean = email.strip().lower()
-                            if clean and "@" in clean:
-                                weekly_counts[clean] = weekly_counts.get(clean, 0) + 1
+            from app.services import redis_service
+            db_sched = redis_service.get_teacher_schedule_db(teacher_name)
+            if db_sched:
+                for slot in db_sched:
+                    for email in slot.get("email", "").split(","):
+                        clean = email.strip().lower()
+                        if clean and "@" in clean:
+                            weekly_counts[clean] = weekly_counts.get(clean, 0) + 1
+            else:
+                data = get_cached_teacher_schedule(teacher_name, ttl_seconds=20)
+                col_indices = [DAY_MAP[g] + 1 for g in CANONICAL_DAYS]
+                for r in range(1, len(data)):
+                    for c in col_indices:
+                        if c < len(data[r]) and data[r][c]:
+                            for email in data[r][c].split(","):
+                                clean = email.strip().lower()
+                                if clean and "@" in clean:
+                                    weekly_counts[clean] = weekly_counts.get(clean, 0) + 1
         except Exception:
             pass
 
@@ -231,9 +240,35 @@ def save_full_schedule(teacher_name: str, auth_email: str, all_schedules: List[D
 
     sheet_schedule.update(matrix, "A2:L51")
 
-    # AGGIORNA IMMEDIATAMENTE LA CACHE IN RAM DEL DOCENTE:
+    # AGGIORNA IMMEDIATAMENTE IL DB REDIS E LA CACHE IN RAM DEL DOCENTE:
     # Così se il client o altre schede richiedono l'orario a 0ms dopo il salvataggio,
-    # serviamo subito la nuova matrice pulita senza studenti rimossi, anche sotto quota limit Google 429
+    # serviamo subito la nuova matrice pulita senza studenti rimossi, direttamente da Redis a latenza minima
+    try:
+        from app.services import redis_service
+        from app.services.sheets_service import get_cached_sheet_values
+        try:
+            studenti_rows_init = get_cached_sheet_values("Studenti", ttl_seconds=60)
+            nomi_map_init = {
+                r[1].lower().strip(): f"{r[2]} {r[3]}".strip()
+                for r in studenti_rows_init[1:] if len(r) >= 4 and r[1]
+            }
+        except Exception:
+            nomi_map_init = {}
+
+        formatted_redis_schedules = []
+        for (g, o), ems in sorted(seen_slots.items(), key=lambda x: (CANONICAL_DAYS.index(x[0][0]) if x[0][0] in CANONICAL_DAYS else 99, x[0][1])):
+            st_arr = [{"email": e, "nome": nomi_map_init.get(e.lower(), e)} for e in ems]
+            formatted_redis_schedules.append({
+                "giorno": g,
+                "ora": o,
+                "email": ",".join(ems),
+                "students": st_arr,
+                "nome": st_arr[0]["nome"] if st_arr else ""
+            })
+        redis_service.save_teacher_schedule_db(teacher_name, formatted_redis_schedules)
+    except Exception as err_redis:
+        print(f"[SCHEDULE_SERVICE] Errore salvataggio orario su Redis: {err_redis}")
+
     header = [""] * 12
     for giorno in CANONICAL_DAYS:
         col_idx = DAY_MAP[giorno]
@@ -298,6 +333,12 @@ def remove_slot_and_decrement(student_email: str, teacher_name: str) -> bool:
     return False
 
 def reset_schedule_for_week(teacher_name: str, auth_email: str):
+    try:
+        from app.services import redis_service
+        redis_service.save_teacher_schedule_db(teacher_name, [])
+    except Exception as e_red:
+        print(f"[SCHEDULE_SERVICE] Errore reset orario Redis: {e_red}")
+
     sheet = get_or_create_teacher_sheet(teacher_name)
     data = sheet.get_all_values()
     col_indices = [DAY_MAP[g] + 1 for g in CANONICAL_DAYS]
