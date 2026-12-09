@@ -183,6 +183,13 @@ def sync_schedules_to_calendar(calendar_id: str, teacher_name: str, all_schedule
             except Exception as del_err:
                 print(f"Errore rimozione evento obsoleto {fp}: {del_err}")
 
+        # 7. Mantieni il DB Redis immediatamente coerente con Google Calendar
+        try:
+            from app.services import redis_service
+            redis_service.ensure_redis_synced_with_calendar(force=True)
+        except Exception as sync_err:
+            print(f"[CALENDAR_SYNC] Avviso aggiornamento Redis post-sync: {sync_err}")
+
     except Exception as e:
         print(f"Errore Sync Calendario: {e}")
 

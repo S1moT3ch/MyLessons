@@ -78,11 +78,12 @@ def get_teacher_subscribers_with_counts(teacher_id: str) -> List[Dict]:
     if teacher_name:
         try:
             from app.services import redis_service
+            from app.services.redis_service import canonicalize_email
             db_sched = redis_service.get_teacher_schedule_db(teacher_name)
             if db_sched:
                 for slot in db_sched:
                     for email in slot.get("email", "").split(","):
-                        clean = email.strip().lower()
+                        clean = canonicalize_email(email)
                         if clean and "@" in clean:
                             weekly_counts[clean] = weekly_counts.get(clean, 0) + 1
             else:
@@ -92,7 +93,7 @@ def get_teacher_subscribers_with_counts(teacher_id: str) -> List[Dict]:
                     for c in col_indices:
                         if c < len(data[r]) and data[r][c]:
                             for email in data[r][c].split(","):
-                                clean = email.strip().lower()
+                                clean = canonicalize_email(email)
                                 if clean and "@" in clean:
                                     weekly_counts[clean] = weekly_counts.get(clean, 0) + 1
         except Exception:
@@ -107,7 +108,7 @@ def get_teacher_subscribers_with_counts(teacher_id: str) -> List[Dict]:
         except Exception as e_db:
             print(f"[SCHEDULE_SERVICE] Avviso statistiche DB per '{teacher_name}': {e_db}")
 
-    result = []
+    deduped = {}
     for row in filtered_subs:
         email = row[1].lower().strip()
         from app.services.redis_service import canonicalize_email
@@ -125,16 +126,31 @@ def get_teacher_subscribers_with_counts(teacher_id: str) -> List[Dict]:
             da_pagare = int(row[6]) if len(row) > 6 and row[6].isdigit() else 0
             tar = float(row[7]) if len(row) > 7 and row[7].replace(".", "", 1).isdigit() else 0.0
 
-        result.append({
-            "studentName": nomi_studenti.get(email, "Sconosciuto"),
-            "studentEmail": row[1],
+        item = {
+            "studentName": nomi_studenti.get(email) or nomi_studenti.get(clean_em) or "Sconosciuto",
+            "studentEmail": clean_em if clean_em in db_stats or email != clean_em else row[1],
             "date": format_iso_date(raw_date),
-            "lessonCount": weekly_counts.get(email, 0),
+            "lessonCount": weekly_counts.get(clean_em, weekly_counts.get(email, 0)),
             "lezioniSvolte": svolte,
             "lezioniDaPagare": da_pagare,
             "tariffa": tar
-        })
-    return result
+        }
+        existing = deduped.get(clean_em)
+        if not existing:
+            deduped[clean_em] = item
+        else:
+            # Preferisci la riga con email canonica o con valori/nome più completi
+            if email == clean_em and existing["studentEmail"].lower().strip() != clean_em:
+                deduped[clean_em] = item
+            else:
+                existing["lezioniSvolte"] = max(existing["lezioniSvolte"], item["lezioniSvolte"])
+                existing["lezioniDaPagare"] = max(existing["lezioniDaPagare"], item["lezioniDaPagare"])
+                if existing["tariffa"] == 0 and item["tariffa"] > 0:
+                    existing["tariffa"] = item["tariffa"]
+                if existing["studentName"] == "Sconosciuto" and item["studentName"] != "Sconosciuto":
+                    existing["studentName"] = item["studentName"]
+
+    return list(deduped.values())
 
 def save_full_schedule(teacher_name: str, auth_email: str, all_schedules: List[Dict]) -> bool:
     import time

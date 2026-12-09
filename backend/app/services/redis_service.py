@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import urllib.request
 import urllib.error
 import re
@@ -175,6 +176,43 @@ def execute_redis_command(*args) -> Any:
         return cnt
     return None
 
+def execute_redis_pipeline(commands: List[List[Any]]) -> List[Any]:
+    """
+    Esegue un batch di comandi Redis in una singola richiesta HTTP Upstash /pipeline,
+    oppure in fallback sequenziale.
+    """
+    if not commands:
+        return []
+
+    upstash_url = os.getenv("UPSTASH_REDIS_REST_URL") or UPSTASH_REST_URL
+    upstash_token = os.getenv("UPSTASH_REDIS_REST_TOKEN") or UPSTASH_REST_TOKEN
+    if upstash_url and upstash_token:
+        try:
+            url = upstash_url.rstrip("/") + "/pipeline"
+            results = []
+            # Invia in blocchi da 100 comandi per rimanere ampiamente sotto i limiti payload
+            for i in range(0, len(commands), 100):
+                chunk = [[str(x) for x in c] for c in commands[i:i + 100]]
+                body_json = json.dumps(chunk).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=body_json,
+                    headers={
+                        "Authorization": f"Bearer {upstash_token}",
+                        "Content-Type": "application/json"
+                    },
+                    method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=8) as response:
+                    res_list = json.loads(response.read().decode("utf-8"))
+                    if isinstance(res_list, list):
+                        results.extend([item.get("result") if isinstance(item, dict) else item for item in res_list])
+            return results
+        except Exception as e:
+            print(f"[REDIS_PIPELINE] Fallback sequenziale: {e}")
+
+    return [execute_redis_command(*c) for c in commands]
+
 def save_teacher_schedule_db(teacher_name: str, schedules: List[Dict[str, Any]]) -> bool:
     """Salva la matrice/griglia oraria del docente direttamente nel DB Redis."""
     clean_t = (teacher_name or "").strip()
@@ -231,40 +269,117 @@ def mark_lesson_cancelled(teacher_name: str, student_email: str, date_str: str, 
             pass
     return found
 
-def backfill_from_google_calendar() -> Dict[str, Any]:
+_last_cal_sync_ts: float = 0.0
+_cal_sync_in_progress: bool = False
+
+def invalidate_calendar_sync_cache():
+    global _last_cal_sync_ts
+    _last_cal_sync_ts = 0.0
+    try:
+        execute_redis_command("SET", "mylessons:last_calendar_sync", "0")
+    except Exception:
+        pass
+
+def ensure_redis_synced_with_calendar(max_age_seconds: int = 300, force: bool = False) -> bool:
+    """
+    Garantisce che il DB Redis sia automaticamente coerente con Google Calendar.
+    Esegue il backfill incrementale al massimo ogni `max_age_seconds` (o subito se `force=True`).
+    """
+    global _last_cal_sync_ts, _cal_sync_in_progress
+    if _cal_sync_in_progress:
+        return False
+
+    now_ts = time.time()
+    if not force:
+        if (now_ts - _last_cal_sync_ts) < max_age_seconds:
+            return False
+        try:
+            raw_ts = execute_redis_command("GET", "mylessons:last_calendar_sync")
+            if raw_ts is not None:
+                remote_ts = float(raw_ts)
+                if (now_ts - remote_ts) < max_age_seconds:
+                    _last_cal_sync_ts = remote_ts
+                    return False
+        except Exception:
+            pass
+
+    _cal_sync_in_progress = True
+    try:
+        res = backfill_from_google_calendar(days_back=35 if not force else 45)
+        if res.get("status") == "success":
+            _last_cal_sync_ts = time.time()
+            try:
+                execute_redis_command("SET", "mylessons:last_calendar_sync", str(_last_cal_sync_ts))
+            except Exception:
+                pass
+            return True
+    except Exception as e:
+        print(f"[REDIS_SYNC] Errore auto-sync Google Calendar: {e}")
+    finally:
+        _cal_sync_in_progress = False
+    return False
+
+def backfill_from_google_calendar(days_back: int = 60) -> Dict[str, Any]:
     """Scansiona tutti gli eventi storici e futuri da Google Calendar e li memorizza in Redis."""
     try:
-        from app.core.google_clients import get_calendar_client
+        from app.core.google_clients import get_calendar_client, get_main_spreadsheet
         service = get_calendar_client()
     except Exception as e:
         return {"status": "error", "message": f"Inizializzazione Google Calendar fallita: {str(e)}"}
 
+    calendars_to_sync: List[Tuple[str, str]] = []
+    seen_cal_ids = set()
+
     try:
         cal_list = service.calendarList().list().execute()
-        items = cal_list.get("items", [])
+        for c in cal_list.get("items", []):
+            summary = c.get("summary", "")
+            cal_id = c.get("id")
+            if not cal_id or cal_id in seen_cal_ids:
+                continue
+            t_name = None
+            if "simone" in summary.lower() or "cantore" in summary.lower():
+                t_name = "Simone Cantore"
+            elif "katia" in summary.lower() or "loliva" in summary.lower():
+                t_name = "Katia Loliva"
+            if t_name:
+                seen_cal_ids.add(cal_id)
+                calendars_to_sync.append((t_name, cal_id))
     except Exception as e:
-        return {"status": "error", "message": f"Recupero calendari fallito: {str(e)}"}
+        print(f"[REDIS_SYNC] Avviso calendarList: {e}")
+
+    # Integra anche eventuali calendari dal foglio Insegnanti (es. se non presenti in calendarList)
+    try:
+        ss = get_main_spreadsheet()
+        ins_rows = ss.worksheet("Insegnanti").get_all_values()[1:]
+        for r in ins_rows:
+            if len(r) > 7 and r[7].strip():
+                cal_id = r[7].strip()
+                t_name = f"{r[2]} {r[3]}".strip() if len(r) >= 4 else ""
+                if t_name and cal_id not in seen_cal_ids:
+                    seen_cal_ids.add(cal_id)
+                    calendars_to_sync.append((t_name, cal_id))
+    except Exception as e:
+        print(f"[REDIS_SYNC] Avviso lettura Insegnanti: {e}")
+
+    if not calendars_to_sync:
+        return {"status": "error", "message": "Nessun calendario docente trovato"}
 
     now = datetime.now()
-    time_min = (now - timedelta(days=60)).strftime("%Y-%m-%dT00:00:00Z")
-    time_max = (now + timedelta(days=30)).strftime("%Y-%m-%dT23:59:59Z")
+    window_start_dt = (now - timedelta(days=days_back)).replace(hour=0, minute=0, second=0, microsecond=0)
+    window_end_dt = (now + timedelta(days=30)).replace(hour=23, minute=59, second=59, microsecond=0)
+    time_min = window_start_dt.strftime("%Y-%m-%dT00:00:00Z")
+    time_max = window_end_dt.strftime("%Y-%m-%dT23:59:59Z")
 
     total_events_synced = 0
     teachers_synced = []
+    seen_event_ids_by_teacher: Dict[str, set] = {}
+    pipeline_cmds: List[List[Any]] = []
 
-    for c in items:
-        summary = c.get("summary", "")
-        cal_id = c.get("id")
-        t_name = None
-        if "simone" in summary.lower() or "cantore" in summary.lower():
-            t_name = "Simone Cantore"
-        elif "katia" in summary.lower() or "loliva" in summary.lower():
-            t_name = "Katia Loliva"
-        else:
-            continue
-
+    for t_name, cal_id in calendars_to_sync:
         if t_name not in teachers_synced:
             teachers_synced.append(t_name)
+        seen_event_ids_by_teacher.setdefault(t_name, set())
 
         try:
             events_result = service.events().list(
@@ -304,6 +419,9 @@ def backfill_from_google_calendar() -> Dict[str, Any]:
             if not student_email:
                 continue
 
+            if ev_id:
+                seen_event_ids_by_teacher[t_name].add(ev_id)
+
             student_email = canonicalize_email(student_email)
             student_name = title.replace(student_email, "").strip(" -:,()")
 
@@ -313,8 +431,9 @@ def backfill_from_google_calendar() -> Dict[str, Any]:
             except Exception:
                 status = "svolta"
 
+            fp = f"{t_name}_{student_email}_{start}"
             lesson_data = {
-                "fingerprint": f"{t_name}_{student_email}_{start}",
+                "fingerprint": fp,
                 "event_id": ev_id,
                 "teacher_name": t_name,
                 "student_email": student_email,
@@ -325,8 +444,65 @@ def backfill_from_google_calendar() -> Dict[str, Any]:
                 "source": "google_calendar_backfill",
                 "synced_at": now.isoformat()
             }
-            save_or_update_lesson(t_name, lesson_data)
+            pipeline_cmds.append(["SET", f"mylessons:lesson:{fp}", json.dumps(lesson_data)])
+            pipeline_cmds.append(["SADD", f"mylessons:teacher:{t_name}:lessons", fp])
+            pipeline_cmds.append(["SADD", f"mylessons:teacher:{t_name}:students", student_email])
+            pipeline_cmds.append(["SADD", "mylessons:teachers", t_name])
             total_events_synced += 1
+
+    if pipeline_cmds:
+        execute_redis_pipeline(pipeline_cmds)
+
+    # Rimuovi da Redis eventuali lezioni provenienti da Calendar nella finestra [time_min, time_max]
+    # che sono state eliminate da Google Calendar, e rimuovi eventuali duplicati con stesso (studente, ora)
+    prune_cmds: List[List[Any]] = []
+    for t_name, active_ev_ids in seen_event_ids_by_teacher.items():
+        try:
+            fps = execute_redis_command("SMEMBERS", f"mylessons:teacher:{t_name}:lessons") or []
+            if not fps:
+                continue
+            raw_list = execute_redis_pipeline([["GET", f"mylessons:lesson:{fp}"] for fp in fps])
+            seen_slots_for_teacher: Dict[Tuple[str, str], str] = {}
+            for fp, raw in zip(fps, raw_list):
+                if not raw:
+                    continue
+                try:
+                    l_data = json.loads(raw)
+                    s_em = canonicalize_email(l_data.get("student_email", ""))
+                    st_str = l_data.get("start_time", "")
+                    src = l_data.get("source", "")
+                    slot_key = (s_em, st_str[:16]) if (s_em and len(st_str) >= 16) else None
+
+                    # 1. Rimuovi eventi Calendar eliminati nella finestra attiva
+                    if src == "google_calendar_backfill" and st_str:
+                        ev_dt = datetime.fromisoformat(st_str.replace("Z", "+00:00").split("+")[0])
+                        if window_start_dt <= ev_dt <= window_end_dt:
+                            ev_id = l_data.get("event_id")
+                            if ev_id and ev_id not in active_ev_ids:
+                                prune_cmds.append(["DEL", f"mylessons:lesson:{fp}"])
+                                prune_cmds.append(["SREM", f"mylessons:teacher:{t_name}:lessons", fp])
+                                continue
+
+                    # 2. Deduplica eventuali doppioni storici (es. FP_... / FP_MAN_... vs google_calendar_backfill)
+                    if slot_key:
+                        if slot_key in seen_slots_for_teacher:
+                            prev_fp = seen_slots_for_teacher[slot_key]
+                            if src == "google_calendar_backfill" and not prev_fp.startswith(f"{t_name}_"):
+                                prune_cmds.append(["DEL", f"mylessons:lesson:{prev_fp}"])
+                                prune_cmds.append(["SREM", f"mylessons:teacher:{t_name}:lessons", prev_fp])
+                                seen_slots_for_teacher[slot_key] = fp
+                            else:
+                                prune_cmds.append(["DEL", f"mylessons:lesson:{fp}"])
+                                prune_cmds.append(["SREM", f"mylessons:teacher:{t_name}:lessons", fp])
+                        else:
+                            seen_slots_for_teacher[slot_key] = fp
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if prune_cmds:
+        execute_redis_pipeline(prune_cmds)
 
     return {
         "status": "success",
@@ -513,6 +689,7 @@ def get_teacher_real_stats(teacher_filter: Optional[str] = None) -> Dict[str, An
     per uno o tutti gli insegnanti. Include lezioni salvate in Calendar, offset di partenza storico memorizzato
     nel DB, totale effettivo allineato, lezioni registrate su Foglio (Iscrizioni), tariffe e importi da pagare.
     """
+    ensure_redis_synced_with_calendar()
     all_teachers = list(execute_redis_command("SMEMBERS", "mylessons:teachers") or [])
     for kt in ["Simone Cantore", "Katia Loliva"]:
         if kt not in all_teachers:
@@ -579,14 +756,20 @@ def get_teacher_real_stats(teacher_filter: Optional[str] = None) -> Dict[str, An
         total_programmate = 0
         total_annullate = 0
 
-        # Elabora le lezioni memorizzate nel Calendar / Redis
-        for fp in lesson_fps:
-            raw = execute_redis_command("GET", f"mylessons:lesson:{fp}")
+        # Elabora le lezioni memorizzate nel Calendar / Redis (in batch tramite pipeline)
+        raw_lessons = execute_redis_pipeline([["GET", f"mylessons:lesson:{fp}"] for fp in lesson_fps]) if lesson_fps else []
+        seen_lesson_slots = set()
+        for fp, raw in zip(lesson_fps, raw_lessons):
             if not raw:
                 continue
             try:
                 l_data = json.loads(raw)
                 s_em = canonicalize_email(l_data.get("student_email", ""))
+                st_time_key = l_data.get("start_time", "")[:16]
+                if s_em and st_time_key:
+                    if (s_em, st_time_key) in seen_lesson_slots:
+                        continue
+                    seen_lesson_slots.add((s_em, st_time_key))
                 s_name = l_data.get("student_name", "")
                 status = l_data.get("status", "svolta")
                 tariffa = float(l_data.get("tariffa", 0.0))
@@ -862,6 +1045,7 @@ def get_teacher_students_db_stats(teacher_name: str) -> Dict[str, Dict[str, Any]
     if not clean_t:
         return {}
 
+    ensure_redis_synced_with_calendar()
     now = datetime.now()
 
     # 1. Recupera tutti i fingerprints delle lezioni dell'insegnante dal DB
@@ -881,6 +1065,7 @@ def get_teacher_students_db_stats(teacher_name: str) -> Dict[str, Dict[str, Any]
                 else:
                     raw_list.append(res)
 
+        seen_db_slots = set()
         for raw in raw_list:
             if not raw:
                 continue
@@ -891,6 +1076,11 @@ def get_teacher_students_db_stats(teacher_name: str) -> Dict[str, Dict[str, Any]
                     continue
                 status = l_data.get("status", "svolta")
                 st = l_data.get("start_time", "")
+                if st and len(st) >= 16:
+                    slot_k = (s_em, st[:16])
+                    if slot_k in seen_db_slots:
+                        continue
+                    seen_db_slots.add(slot_k)
 
                 is_svolta = (status == "svolta")
                 if not is_svolta and status != "annullata" and st:
@@ -933,7 +1123,15 @@ def get_teacher_students_db_stats(teacher_name: str) -> Dict[str, Dict[str, Any]
                     sv = int(r[5]) if len(r) > 5 and str(r[5]).strip().isdigit() else 0
                     dp = int(r[6]) if len(r) > 6 and str(r[6]).strip().isdigit() else 0
                     tar = float(r[7]) if len(r) > 7 and str(r[7]).replace(".", "", 1).strip().isdigit() else 0.0
-                    sheet_data_map[s_em] = {"sheetSvolte": sv, "sheetDaPagare": dp, "tariffa": tar}
+                    existing_sh = sheet_data_map.get(s_em)
+                    if not existing_sh:
+                        sheet_data_map[s_em] = {"sheetSvolte": sv, "sheetDaPagare": dp, "tariffa": tar}
+                    else:
+                        sheet_data_map[s_em] = {
+                            "sheetSvolte": max(existing_sh["sheetSvolte"], sv),
+                            "sheetDaPagare": max(existing_sh["sheetDaPagare"], dp),
+                            "tariffa": existing_sh["tariffa"] if existing_sh["tariffa"] > 0 else tar
+                        }
     except Exception:
         pass
 
