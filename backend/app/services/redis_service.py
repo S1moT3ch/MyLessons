@@ -16,6 +16,7 @@ _local_mock_db: Dict[str, Any] = {}
 # Mappa alias email per studenti con email differenti tra Calendar e Scheda Iscrizioni
 STUDENT_EMAIL_ALIASES = {
     "cavalerisofia2009@gmail.com": "cavaleri.sofia@liceomajoranalaterza.edu.it",
+    "giorgia.palmisano@canudo.edu.it": "giorgiapalmisano2009@gmail.com",
     "gianlucabellcicco@gmail.com": "gianlucabellicicco@gmail.com",
     "corcionegreta@gmail.com": "corcionegrela@gmail.com",
     "ayakhamlich010@gmail.com": "ayakhamlichi010@gmail.com",
@@ -25,6 +26,19 @@ STUDENT_EMAIL_ALIASES = {
 def canonicalize_email(email: str) -> str:
     clean = str(email or "").strip().lower()
     return STUDENT_EMAIL_ALIASES.get(clean, clean)
+
+def get_email_aliases(email: str) -> set:
+    """Restituisce l'insieme di tutte le email equivalenti (alias bidirezionali) per uno studente."""
+    clean = str(email or "").strip().lower()
+    if not clean:
+        return set()
+    canonical = canonicalize_email(clean)
+    aliases = {clean, canonical}
+    for k, v in STUDENT_EMAIL_ALIASES.items():
+        if k == clean or v == clean or k == canonical or v == canonical:
+            aliases.add(k)
+            aliases.add(v)
+    return aliases
 
 def get_valid_admin_keys() -> set:
     """Restituisce dinamicamente l'insieme di chiavi valide dalle variabili d'ambiente ad ogni richiesta."""

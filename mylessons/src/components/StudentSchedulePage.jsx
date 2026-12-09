@@ -110,7 +110,7 @@ export default function StudentSchedulePage() {
                 const data = await res.json();
                 if (data.status === "success") {
                     setMyTeachers(data.data);
-                    if (data.data.length === 1) setSelectedTeacherName(data.data[0].teacherName);
+                    if (data.data.length >= 1) setSelectedTeacherName(data.data[0].teacherName);
                 }
             } catch (e) { console.error(e); }
             finally { setLoadingAnagrafica(false); }

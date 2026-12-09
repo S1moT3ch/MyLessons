@@ -228,6 +228,7 @@ async def handle_get(request: Request):
         return JSONResponse({"status": "error", "message": "Non autorizzato: Sessione non valida"}, status_code=401)
 
     if action == "getStudentPersonalSchedule":
+        email_aliases = redis_service.get_email_aliases(auth_email)
         subs = sheets_service.get_student_subscriptions(auth_email)
         target_teachers = [s["teacherName"] for s in subs if s.get("teacherName")]
 
@@ -249,6 +250,27 @@ async def handle_get(request: Request):
                 norm_key = normalize_fb_key(parts[0], parts[1], parts[2], parts[3])
                 fb_map[norm_key] = item_data
 
+        def _build_slot_item(t_name: str, g: str, ora_fmt: str) -> Dict[str, Any]:
+            clean_time = re.sub(r"[^0-9]", "", ora_fmt)
+            fb_obj = None
+            for em in email_aliases:
+                raw_key = f"{t_name}-{g.strip()}-{clean_time}-{em}"
+                norm_key = normalize_fb_key(t_name, g, ora_fmt, em)
+                fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
+                if fb_obj:
+                    break
+            if not fb_obj:
+                for k, val in fb_map.items():
+                    if any(em in k for em in email_aliases) and (clean_time in k or ora_fmt in k):
+                        fb_obj = val
+                        break
+            return {
+                "giorno": g,
+                "ora": ora_fmt,
+                "teacherName": t_name,
+                "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
+            }
+
         result = []
         for t_name in target_teachers:
             try:
@@ -262,26 +284,8 @@ async def handle_get(request: Request):
                 if teacher_sched is not None and len(teacher_sched) > 0:
                     for slot in teacher_sched:
                         slot_emails = [e.strip().lower() for e in slot.get("email", "").split(",") if e.strip()]
-                        if auth_email in slot_emails:
-                            g = slot.get("giorno", "")
-                            ora_fmt = str(slot.get("ora", "")).strip()
-                            clean_time = re.sub(r"[^0-9]", "", ora_fmt)
-                            raw_key = f"{t_name}-{g.strip()}-{clean_time}-{auth_email}"
-                            norm_key = normalize_fb_key(t_name, g, ora_fmt, auth_email)
-
-                            fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
-                            if not fb_obj:
-                                for k, val in fb_map.items():
-                                    if auth_email in k and (clean_time in k or ora_fmt in k):
-                                        fb_obj = val
-                                        break
-
-                            result.append({
-                                "giorno": g,
-                                "ora": ora_fmt,
-                                "teacherName": t_name,
-                                "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
-                            })
+                        if any(e in email_aliases for e in slot_emails):
+                            result.append(_build_slot_item(t_name, slot.get("giorno", ""), str(slot.get("ora", "")).strip()))
                 else:
                     # 2. Fallback a Google Sheets se non ancora memorizzato in Redis
                     data = get_cached_teacher_schedule(t_name, ttl_seconds=20)
@@ -293,25 +297,8 @@ async def handle_get(request: Request):
                         for r in range(1, len(data)):
                             if col_em < len(data[r]) and data[r][col_em]:
                                 emails_in_slot = [e.strip().lower() for e in data[r][col_em].split(",") if e.strip()]
-                                if auth_email in emails_in_slot:
-                                    ora_fmt = str(data[r][col_ora]).strip()
-                                    clean_time = re.sub(r"[^0-9]", "", ora_fmt)
-                                    raw_key = f"{t_name}-{g.strip()}-{clean_time}-{auth_email}"
-                                    norm_key = normalize_fb_key(t_name, g, ora_fmt, auth_email)
-
-                                    fb_obj = fb_map.get(norm_key) or fb_map.get(raw_key)
-                                    if not fb_obj:
-                                        for k, val in fb_map.items():
-                                            if auth_email in k and (clean_time in k or ora_fmt in k):
-                                                fb_obj = val
-                                                break
-
-                                    result.append({
-                                        "giorno": g,
-                                        "ora": ora_fmt,
-                                        "teacherName": t_name,
-                                        "feedbacks": [fb_obj if fb_obj else {"status": "In attesa", "note": ""}]
-                                    })
+                                if any(e in email_aliases for e in emails_in_slot):
+                                    result.append(_build_slot_item(t_name, g, str(data[r][col_ora]).strip()))
             except Exception as e_sheet:
                 print(f"[DISPATCHER] Errore lettura orario '{t_name}': {e_sheet}")
 

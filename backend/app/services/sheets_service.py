@@ -93,11 +93,25 @@ def check_user_role(email: str) -> Tuple[bool, Optional[str]]:
 
 def get_student_subscriptions(student_email: str) -> List[Dict]:
     from app.services.schedule_service import format_iso_date
+    from app.services.redis_service import get_email_aliases
+    aliases = get_email_aliases(student_email)
     rows = get_cached_sheet_values("Iscrizioni", ttl_seconds=20)
-    return [
-        {"teacherId": r[2], "teacherName": r[3], "date": format_iso_date(r[4]) if len(r) > 4 else ""}
-        for r in rows[1:] if len(r) > 4 and r[1].lower().strip() == student_email.lower().strip()
-    ]
+    subs = []
+    seen_teachers = set()
+    for r in rows[1:]:
+        if len(r) > 4 and r[1].lower().strip() in aliases:
+            t_name = str(r[3] or "").strip()
+            t_key = t_name.lower()
+            if t_key and t_key in seen_teachers:
+                continue
+            if t_key:
+                seen_teachers.add(t_key)
+            subs.append({
+                "teacherId": r[2],
+                "teacherName": t_name,
+                "date": format_iso_date(r[4]) if len(r) > 4 else ""
+            })
+    return subs
 
 def get_teacher_name_by_id_or_email(teacher_id: str, email: str = "") -> str:
     insegnanti = get_cached_sheet_values("Insegnanti", ttl_seconds=60)[1:]
